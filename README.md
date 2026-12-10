@@ -21,6 +21,13 @@ And **the layer's own disable switch does not work either.** Setting `DISABLE_VK
 | `VK_LOADER_LAYERS_DISABLE=VK_LAYER_VALVE_steam_overlay_64,VK_LAYER_VALVE_steam_overlay_32` | **0** |
 | `DISABLE_VK_LAYER_VALVE_steam_overlay_1=1` | **2** |
 
+And the same measurement **through the wrapper**, so the tool is verified end to end and not only as an environment snippet — same box, Steam overlay already switched off in the client:
+
+| | `steam_overlay` layers seen | `mangohud` seen |
+|---|---|---|
+| `vulkaninfo` | **2** | 1 |
+| `zerohook-linux run -- vulkaninfo` | **0** | **0** |
+
 ## Use
 
 ```
