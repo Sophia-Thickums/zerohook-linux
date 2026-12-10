@@ -28,12 +28,13 @@ zerohook-linux list                 what Vulkan layers exist, and which are over
 zerohook-linux watch <pid>          what is loaded inside a running game
 zerohook-linux env                  the environment / Steam launch line that disables them
 zerohook-linux env --all            include functional layers (see below)
+zerohook-linux run -- <command...>  launch a game with the hooks already stripped
 ```
 
 ```
 $ zerohook-linux list
 VK_LAYER_MANGOHUD_overlay_x86_64            implicit  MangoHud
-VK_LAYER_VALVE_steam_fossilize_64           implicit  Steam Fossilize (shader recording)
+VK_LAYER_VALVE_steam_fossilize_64           implicit  Steam Fossilize (shader recording - functional, keep)
 VK_LAYER_VALVE_steam_overlay_64             implicit  Steam overlay
 VK_LAYER_MESA_device_select                 implicit  Mesa device select (functional - keep)
 ...
@@ -52,6 +53,30 @@ LD_PRELOAD
 VERDICT: overlay hooks ARE inside this process.
 ```
 
+### `run` — the wrapper
+
+```
+zerohook-linux run -- %command%
+```
+
+Paste that into Steam → Properties → Launch Options and the game starts with the overlay layers
+disabled and `gameoverlayrenderer.so` filtered out of `LD_PRELOAD`. Steam replaces `%command%` with
+the real launch line; `run` takes everything after `--` and `exec`s it, so the wrapper is gone before
+the game starts — same process tree, same signals, same exit code. Exit codes pass through (`run --
+sh -c 'exit 7'` exits 7).
+
+```
+zerohook-linux run --dry-run -- %command%     print the environment and the command, start nothing
+zerohook-linux run --all -- %command%         also disable the functional layers (not recommended)
+```
+
+Two behaviours worth knowing:
+
+- **It appends, never overwrites.** If `VK_LOADER_LAYERS_DISABLE` is already set — by you, by a
+  launcher, by another tool — `run` merges its list in without duplicates rather than replacing yours.
+- **It removes `LD_PRELOAD` entirely when nothing is left.** An empty `LD_PRELOAD` still counts as
+  "set" to some loaders; unsetting it is the honest form of "no preloads".
+
 ## It will not disable a layer that the machine needs
 
 Mesa's `device_select` layer chooses which GPU renders. gamescope's `WSI` layer is how a gamescope session presents at all. Both look like hooks in a layer listing and both are load-bearing. They are named so you can see them, and skipped unless you pass `--all`.
@@ -62,16 +87,26 @@ The change is an environment variable in a launch command. Remove the command an
 
 ## Install
 
+Download the static binary from [Releases](../../releases) — one file, no runtime, no dependencies:
+
 ```sh
-cargo build --release
+curl -L -o zerohook-linux https://github.com/Sophia-Thickums/zerohook-linux/releases/latest/download/zerohook-linux-x86_64
+chmod +x zerohook-linux
+./zerohook-linux list
 ```
 
-Rust, standard library only, no crates, ~320 KB.
+Or build it: `cargo build --release`, or `RUSTFLAGS="-C target-feature=+crt-static" cargo build --release`
+for the static build the release uses.
+
+Rust, standard library only, no crates. ~350 KB dynamic, ~1.2 MB static.
 
 ## What is not here yet
 
-- A wrapper mode that launches a game with the environment applied.
-- A per-game profile file. For now, `env` prints the line to paste into Steam → Properties → Launch Options.
+- A per-game profile file. For now, `env` prints the line to paste, and `run -- %command%` does the
+  work without a profile.
 - KWin/desktop output selection. On Wayland, `gamescope -O` is only a preference and the compositor places the window; that is a window-rule job, not this tool's.
+- Blocking an arbitrary injected library by name, the way Windows ZeroHook denies a DLL. On Linux the
+  preload path is Steam's specifically; anything else that arrives by preload is a launch-script
+  problem, and this tool reports it in `watch` rather than guessing.
 
 GPL-3.0-only, matching ZeroHook's own licence.

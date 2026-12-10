@@ -20,7 +20,9 @@
 
 use std::env;
 use std::fs;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 // ------------------------------------------------------------------ tiny json reader
 
@@ -67,7 +69,7 @@ struct Layer {
 /// the machine, so they are named (you can see them) but never disabled unless you ask with --all.
 const KHOWN: &[(&str, &str, bool)] = &[
     ("steam_overlay", "Steam overlay", true),
-    ("fossilize", "Steam Fossilize (shader recording)", true),
+    ("fossilize", "Steam Fossilize (shader recording - functional, keep)", false),
     ("mangohud", "MangoHud", true),
     ("discord", "Discord overlay", true),
     ("obs", "OBS / capture", true),
@@ -184,12 +186,25 @@ fn cmd_list() {
             l.hook.unwrap_or("-"),
             l.manifest.display()
         );
+        // An unclassified layer is the one a reader most needs help with: show the library it loads,
+        // because the manifest name and the .so name often disagree and the .so is what you grep for.
+        if l.hook.is_none() {
+            println!("{:44} {:8} library: {}", "", "", l.library);
+        }
     }
-    let hooks: Vec<&Layer> = layers.iter().filter(|l| l.hook.is_some()).collect();
+    let overlays = layers.iter().filter(|l| is_overlay(&l.name)).count();
+    let functional = layers
+        .iter()
+        .filter(|l| l.hook.is_some() && !is_overlay(&l.name))
+        .count();
     println!();
-    println!("{} of {} layers are overlay/hook layers.", hooks.len(), layers.len());
-    if !hooks.is_empty() {
-        println!("Disable them with `zerohook-linux env`.");
+    // Count overlays and functional layers separately: "8 of 9 are overlays" overstates, because the
+    // functional ones are named so they can be seen, not so they can be disabled.
+    println!(
+        "{overlays} overlay layer(s) would be disabled; {functional} functional layer(s) are named and kept."
+    );
+    if overlays > 0 {
+        println!("Disable them with `zerohook-linux env`, or launch through `zerohook-linux run -- %command%`.");
     }
 }
 
@@ -248,11 +263,7 @@ fn cmd_watch(pid: &str) {
 
 fn cmd_env(all: bool) {
     let layers = find_layers();
-    let names: Vec<String> = layers
-        .iter()
-        .filter(|l| if all { l.hook.is_some() } else { is_overlay(&l.name) })
-        .map(|l| l.name.clone())
-        .collect();
+    let names = disabled_names(&layers, all);
     if names.is_empty() {
         println!("# no layers matched");
         return;
@@ -265,12 +276,118 @@ fn cmd_env(all: bool) {
     println!("%command%");
 }
 
+/// The layers `env` and `run` disable: overlays only by default, every recognised hook with `--all`.
+fn disabled_names(layers: &[Layer], all: bool) -> Vec<String> {
+    layers
+        .iter()
+        .filter(|l| if all { l.hook.is_some() } else { is_overlay(&l.name) })
+        .map(|l| l.name.clone())
+        .collect()
+}
+
+/// True for an `LD_PRELOAD` entry that is Steam's overlay renderer.
+fn is_overlay_preload(entry: &str) -> bool {
+    let base = entry.rsplit('/').next().unwrap_or(entry);
+    base.contains("gameoverlayrenderer")
+}
+
+/// `LD_PRELOAD` with the overlay renderer removed and empty entries dropped.
+///
+/// Steam sets `gameoverlayrenderer.so` in the game's preload list, and nothing the user does in the
+/// Steam UI removes it - it is in the environment before the game starts. Filtering it here is the
+/// only place it can be filtered without editing Steam's files.
+fn strip_overlay_preload(preload: &str) -> String {
+    preload
+        .split(':')
+        .filter(|p| !p.is_empty() && !is_overlay_preload(p))
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+/// Append our list to any `VK_LOADER_LAYERS_DISABLE` already in the environment, without duplicates.
+fn merge_disable(existing: Option<&str>, ours: &str) -> String {
+    let mut seen: Vec<&str> = Vec::new();
+    for part in existing.unwrap_or("").split(',').chain(ours.split(',')) {
+        let p = part.trim();
+        if !p.is_empty() && !seen.contains(&p) {
+            seen.push(p);
+        }
+    }
+    seen.join(",")
+}
+
+fn cmd_run(args: &[String]) -> ! {
+    let mut all = false;
+    let mut dry = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--all" => {
+                all = true;
+                i += 1;
+            }
+            "--dry-run" => {
+                dry = true;
+                i += 1;
+            }
+            "--" => {
+                i += 1;
+                break;
+            }
+            other if other.starts_with('-') => {
+                eprintln!("run: unknown option {other}");
+                std::process::exit(2);
+            }
+            _ => break,
+        }
+    }
+    let cmd = &args[i..];
+    if cmd.is_empty() {
+        eprintln!("run: needs a command after `--`, e.g. zerohook-linux run -- %command%");
+        std::process::exit(2);
+    }
+
+    let layers = find_layers();
+    let names = disabled_names(&layers, all);
+    let disable = merge_disable(env::var("VK_LOADER_LAYERS_DISABLE").ok().as_deref(), &names.join(","));
+    let preload = env::var("LD_PRELOAD").unwrap_or_default();
+    let new_preload = strip_overlay_preload(&preload);
+
+    if dry {
+        println!("# zerohook-linux run --dry-run");
+        println!("VK_LOADER_LAYERS_DISABLE={disable}");
+        println!("LD_PRELOAD={new_preload}");
+        println!("command: {}", cmd.join(" "));
+        std::process::exit(0);
+    }
+
+    let mut c = Command::new(&cmd[0]);
+    c.args(&cmd[1..]);
+    if !disable.is_empty() {
+        c.env("VK_LOADER_LAYERS_DISABLE", &disable);
+    }
+    if new_preload.is_empty() {
+        // Leaving an empty LD_PRELOAD set is not the same as unsetting it: an empty string still
+        // counts as "set" to some loaders and to anything that tests for presence.
+        c.env_remove("LD_PRELOAD");
+    } else {
+        c.env("LD_PRELOAD", &new_preload);
+    }
+    // exec, not spawn: the wrapper is replaced by the game, so the process tree, signals, exit code
+    // and Steam's process watch all behave exactly as if the game had been launched directly.
+    let err = c.exec();
+    eprintln!("run: failed to start {}: {err}", cmd[0]);
+    std::process::exit(127);
+}
+
 fn usage() {
     eprintln!(
         "zerohook-linux - see and stop overlay hooks on Linux\n\n\
          \x20 list                 what Vulkan layers exist, and which are overlay hooks\n\
          \x20 watch <pid>          what is loaded inside a running process\n\
-         \x20 env [--all]          the environment / Steam launch line that disables the hooks\n"
+         \x20 env [--all]          the environment / Steam launch line that disables the hooks\n\
+         \x20 run [--all] [--dry-run] -- <command...>\n\
+         \x20                      launch a game with the hooks already stripped\n"
     );
 }
 
@@ -286,6 +403,69 @@ fn main() {
             }
         },
         Some("env") => cmd_env(args.iter().any(|a| a == "--all")),
+        Some("run") => cmd_run(&args[1..]),
         _ => usage(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn layer(name: &str) -> Layer {
+        Layer {
+            name: name.to_string(),
+            library: String::new(),
+            manifest: PathBuf::from("/dev/null"),
+            implicit: true,
+            hook: classify(name),
+        }
+    }
+
+    #[test]
+    fn overlay_preload_entries_are_removed() {
+        assert_eq!(
+            strip_overlay_preload("/home/x/.steam/ubuntu12_32/gameoverlayrenderer.so:/usr/lib/libfoo.so"),
+            "/usr/lib/libfoo.so"
+        );
+    }
+
+    #[test]
+    fn empty_and_separator_only_preload_becomes_empty() {
+        assert_eq!(strip_overlay_preload(""), "");
+        assert_eq!(strip_overlay_preload("::"), "");
+        assert_eq!(strip_overlay_preload("gameoverlayrenderer.so:"), "");
+    }
+
+    #[test]
+    fn unrelated_preload_is_untouched() {
+        let keep = "/usr/lib/libgamemode.so:/usr/lib/libMangoHud.so";
+        assert_eq!(strip_overlay_preload(keep), keep);
+    }
+
+    #[test]
+    fn functional_layers_are_never_disabled_by_default() {
+        let layers = vec![
+            layer("VK_LAYER_MESA_device_select"),
+            layer("VK_LAYER_VALVE_steam_overlay_64"),
+            layer("VK_LAYER_VALVE_steam_fossilize_64"),
+        ];
+        let default = disabled_names(&layers, false);
+        assert!(default.iter().any(|n| n.contains("steam_overlay")));
+        assert!(!default.iter().any(|n| n.contains("device_select")));
+        // Fossilize records shaders; it draws nothing, so it is not an overlay and must survive by
+        // default. Disabling it silently changes performance behaviour in the name of removing an
+        // overlay, which is the one thing this tool must not do.
+        assert!(!default.iter().any(|n| n.contains("fossilize")));
+        let all = disabled_names(&layers, true);
+        assert!(all.iter().any(|n| n.contains("device_select")), "--all is the escape hatch, and it must work");
+    }
+
+    #[test]
+    fn disable_list_merges_without_duplicates() {
+        assert_eq!(merge_disable(None, "a,b"), "a,b");
+        assert_eq!(merge_disable(Some("a"), "a,b"), "a,b");
+        assert_eq!(merge_disable(Some("x,y"), "y,z"), "x,y,z");
+        assert_eq!(merge_disable(Some(""), ""), "");
     }
 }
