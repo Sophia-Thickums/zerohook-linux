@@ -1,0 +1,17 @@
+[package]
+name = "zerohook-linux"
+version = "0.1.0"
+edition = "2021"
+description = "See and stop overlay hooks on Linux: Vulkan layers and LD_PRELOAD, without deleting anything."
+license = "GPL-3.0-only"
+
+[[bin]]
+name = "zerohook-linux"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
